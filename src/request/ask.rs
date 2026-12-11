@@ -274,10 +274,21 @@ where
         let tx = self.actor_ref.mailbox_sender();
         match self.mailbox_timeout.into() {
             Some(timeout) => {
-                tx.send_timeout(signal, timeout).await?;
+                tx.send_timeout(signal, timeout)
+                    .await
+                    .map_err(|err| match err {
+                        mpsc::error::SendTimeoutError::Timeout(signal) => {
+                            SendError::Timeout(Some(forwarded(signal)))
+                        }
+                        mpsc::error::SendTimeoutError::Closed(signal) => {
+                            SendError::ActorNotRunning(forwarded(signal))
+                        }
+                    })?;
             }
             None => {
-                tx.send(signal).await?;
+                tx.send(signal)
+                    .await
+                    .map_err(|err| SendError::ActorNotRunning(forwarded(err.0)))?;
             }
         }
 
@@ -311,7 +322,12 @@ where
         };
 
         let tx = self.actor_ref.mailbox_sender();
-        tx.try_send(signal)?;
+        tx.try_send(signal).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(signal) => SendError::MailboxFull(forwarded(signal)),
+            mpsc::error::TrySendError::Closed(signal) => {
+                SendError::ActorNotRunning(forwarded(signal))
+            }
+        })?;
 
         Ok(())
     }
@@ -487,7 +503,8 @@ where
         };
 
         let tx = self.actor_ref.mailbox_sender();
-        tx.blocking_send(signal)?;
+        tx.blocking_send(signal)
+            .map_err(|err| SendError::ActorNotRunning(forwarded(err.0)))?;
 
         Ok(())
     }
@@ -1049,9 +1066,26 @@ fn warn_deadlock<A: Actor>(
     }
 }
 
+/// Recovers the message and reply sender from a failed `forward` send.
+///
+/// The `?` conversions in `error.rs` downcast the signal's message to the error's `M`,
+/// which for a forward is `(M, ReplySender<_>)`. The signal stores the two separately,
+/// so that downcast always fails and the conversion panics.
+fn forwarded<A, M, R>(signal: Signal<A>) -> (M, ReplySender<R>)
+where
+    A: Actor,
+    M: 'static,
+{
+    signal
+        .into_forwarded()
+        .expect("forward signals carry the message and a reply sender")
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use tokio::sync::oneshot;
 
     use crate::{
         Actor,
@@ -1059,6 +1093,7 @@ mod tests {
         error::{Infallible, SendError},
         mailbox,
         message::{Context, Message},
+        reply::{ForwardedReply, ReplySender},
     };
 
     #[tokio::test]
@@ -1780,6 +1815,144 @@ mod tests {
             Err(SendError::Timeout(None))
         ));
         actor_ref.kill();
+
+        Ok(())
+    }
+
+    struct Stopped;
+
+    impl Actor for Stopped {
+        type Args = Self;
+        type Error = Infallible;
+
+        async fn on_start(
+            state: Self::Args,
+            _actor_ref: ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            Ok(state)
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Forwarded(u32);
+
+    impl Message<Forwarded> for Stopped {
+        type Reply = Result<u32, Infallible>;
+
+        async fn handle(
+            &mut self,
+            Forwarded(n): Forwarded,
+            _ctx: &mut Context<Self, Self::Reply>,
+        ) -> Self::Reply {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(n)
+        }
+    }
+
+    fn reply_sender<R>() -> ReplySender<R> {
+        let (tx, _rx) = oneshot::channel();
+        ReplySender::new(tx)
+    }
+
+    #[tokio::test]
+    async fn forward_to_stopped_actor_returns_message() -> Result<(), Box<dyn std::error::Error>> {
+        let actor_ref = Stopped::spawn_with_mailbox(Stopped, mailbox::bounded(100));
+        actor_ref.stop_gracefully().await?;
+        actor_ref.wait_for_shutdown().await;
+
+        assert!(matches!(
+            actor_ref.ask(Forwarded(1)).forward(reply_sender()).await,
+            Err(SendError::ActorNotRunning((Forwarded(1), _)))
+        ));
+        assert!(matches!(
+            actor_ref.ask(Forwarded(2)).try_forward(reply_sender()),
+            Err(SendError::ActorNotRunning((Forwarded(2), _)))
+        ));
+        tokio::task::spawn_blocking(move || {
+            assert!(matches!(
+                actor_ref.ask(Forwarded(3)).blocking_forward(reply_sender()),
+                Err(SendError::ActorNotRunning((Forwarded(3), _)))
+            ));
+        })
+        .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forward_to_full_mailbox_returns_message() -> Result<(), Box<dyn std::error::Error>> {
+        let actor_ref = Stopped::spawn_with_mailbox(Stopped, mailbox::bounded(1));
+        actor_ref.wait_for_startup().await;
+        // The first message is taken by the handler, the second fills the mailbox.
+        for n in 0..2 {
+            actor_ref.ask(Forwarded(n)).try_forward(reply_sender()).ok();
+            tokio::task::yield_now().await;
+        }
+
+        assert!(matches!(
+            actor_ref.ask(Forwarded(7)).try_forward(reply_sender()),
+            Err(SendError::MailboxFull((Forwarded(7), _)))
+        ));
+        assert!(matches!(
+            actor_ref
+                .ask(Forwarded(8))
+                .mailbox_timeout(Duration::from_millis(10))
+                .forward(reply_sender())
+                .await,
+            Err(SendError::Timeout(Some((Forwarded(8), _))))
+        ));
+        actor_ref.kill();
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn context_forward_to_stopped_actor_returns_message()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct Forwarder {
+            target: ActorRef<Stopped>,
+        }
+
+        impl Actor for Forwarder {
+            type Args = Self;
+            type Error = Infallible;
+
+            async fn on_start(
+                state: Self::Args,
+                _actor_ref: ActorRef<Self>,
+            ) -> Result<Self, Self::Error> {
+                Ok(state)
+            }
+        }
+
+        impl Message<Forwarded> for Forwarder {
+            type Reply = ForwardedReply<Forwarded, Result<u32, Infallible>>;
+
+            async fn handle(
+                &mut self,
+                msg: Forwarded,
+                ctx: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                ctx.forward(&self.target, msg).await
+            }
+        }
+
+        let target = Stopped::spawn(Stopped);
+        target.stop_gracefully().await?;
+        target.wait_for_shutdown().await;
+        let forwarder = Forwarder::spawn(Forwarder { target });
+
+        let res = forwarder.ask(Forwarded(5)).await;
+        assert!(
+            matches!(
+                res,
+                Err(SendError::HandlerError(SendError::ActorNotRunning(
+                    Forwarded(5)
+                )))
+            ),
+            "{res:?}"
+        );
+        assert!(forwarder.is_alive());
 
         Ok(())
     }
